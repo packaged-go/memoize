@@ -14,6 +14,7 @@ type options struct {
 	maxErrorTTL     time.Duration // maxErrorTTL is the default and upper bound TTL for cached errors
 	cleanupInterval time.Duration // cleanupInterval is how frequently expired entries are removed from memory. A non-positive interval disables background cleanup.
 	debugLogger     *zap.Logger   // debugLogger receives structured trace events when configured.
+	staleOnError    bool          // staleOnError serves the stale value, within maxTTL, instead of a refresh error.
 }
 
 func defaultOptions() options {
@@ -81,5 +82,20 @@ func WithCleanupInterval(interval time.Duration) Option {
 func WithDebugging(logger *zap.Logger) Option {
 	return func(o *options) {
 		o.debugLogger = logger
+	}
+}
+
+// WithStaleOnError controls what callers get when a refresh fails while the
+// cached value is still within its maximum TTL.
+//
+// By default, the refresh error is returned and cached in place of the value.
+// When enabled, the error is cached in the same way, so the source is not
+// called again until its error TTL expires, but callers get the stale value
+// instead of the error. Once the value passes its maximum TTL, refresh errors
+// are returned as normal. A cold miss has no stale value, so it always returns
+// the error.
+func WithStaleOnError(enabled bool) Option {
+	return func(o *options) {
+		o.staleOnError = enabled
 	}
 }

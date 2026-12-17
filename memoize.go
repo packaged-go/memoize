@@ -41,6 +41,23 @@ type entry[V any] struct {
 	err       error
 	fetchedAt time.Time
 	expiresAt time.Time
+
+	// staleUntil is set only on an error entry holding a stale value: the end
+	// of that value's maxTTL. expiresAt is when the cached error expires.
+	staleUntil time.Time
+}
+
+// servable returns the successful value ent can serve at now, and until when:
+// its own value within maxTTL, or for an error entry, the stale value it kept.
+func (e entry[V]) servable(now time.Time) (V, time.Time, bool) {
+	if e.err == nil && now.Before(e.expiresAt) {
+		return e.value, e.expiresAt, true
+	}
+	if e.err != nil && now.Before(e.staleUntil) {
+		return e.value, e.staleUntil, true
+	}
+	var zero V
+	return zero, time.Time{}, false
 }
 
 type call[V any] struct {
@@ -167,7 +184,9 @@ func (m *Memoizer[K, V, P]) Len() int {
 	return len(m.entries)
 }
 
-// Extend extends the maximum usable lifetime for a cached key.
+// Extend extends the maximum usable lifetime for a cached key. For a cached
+// error holding a stale value (WithStaleOnError), it extends the stale value
+// and leaves the error's expiry alone, so retries continue as before.
 func (m *Memoizer[K, V, P]) Extend(key K, ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -177,9 +196,17 @@ func (m *Memoizer[K, V, P]) Extend(key K, ttl time.Duration) error {
 		m.debugForKey("memoize.extend.miss", key, zap.Duration("ttl", ttl))
 		return ErrNotFound
 	}
-	ent.expiresAt = time.Now().Add(ttl)
+	if ent.err != nil && !ent.staleUntil.IsZero() {
+		ent.staleUntil = time.Now().Add(ttl)
+	} else {
+		ent.expiresAt = time.Now().Add(ttl)
+	}
 	m.entries[key] = ent
-	m.debugForKey("memoize.extend", key, zap.Duration("ttl", ttl), zap.Time("expires_at", ent.expiresAt))
+	m.debugForKey("memoize.extend", key,
+		zap.Duration("ttl", ttl),
+		zap.Time("expires_at", ent.expiresAt),
+		zap.Time("stale_until", ent.staleUntil),
+	)
 	return nil
 }
 
@@ -265,6 +292,16 @@ func (m *Memoizer[K, V, P]) get(key K, params P, waitForFresh bool) (V, error) {
 	}
 	if hasEntry && ent.err != nil && now.Before(ent.expiresAt) {
 		m.mu.Unlock()
+		if stale, _, ok := ent.servable(now); ok {
+			m.debugForKey("memoize.stale.return", key,
+				zap.String("operation", operation),
+				zap.String("reason", "cached_error"),
+				zap.Error(ent.err),
+				zap.Time("error_expires_at", ent.expiresAt),
+				zap.Time("stale_until", ent.staleUntil),
+			)
+			return stale, nil
+		}
 		m.debugForKey("memoize.cache.hit", key,
 			zap.String("operation", operation),
 			zap.String("reason", "cached_error"),
@@ -272,10 +309,19 @@ func (m *Memoizer[K, V, P]) get(key K, params P, waitForFresh bool) (V, error) {
 			zap.Time("fetched_at", ent.fetchedAt),
 			zap.Time("expires_at", ent.expiresAt),
 		)
+		if !ent.staleUntil.IsZero() {
+			// value is a stale value past its maxTTL, not the source's result.
+			var zero V
+			return zero, ent.err
+		}
 		return ent.value, ent.err
 	}
 
-	staleOK := hasEntry && ent.err == nil && now.Before(ent.expiresAt)
+	var stale V
+	staleOK := false
+	if hasEntry {
+		stale, _, staleOK = ent.servable(now)
+	}
 	c := m.getOrStartCallLocked(key, params)
 	m.mu.Unlock()
 
@@ -289,7 +335,7 @@ func (m *Memoizer[K, V, P]) get(key K, params P, waitForFresh bool) (V, error) {
 			zap.String("operation", operation),
 			zap.Bool("stale_available", staleOK),
 		)
-		return m.waitForFresh(c, ent, staleOK)
+		return m.waitForFresh(c, stale, staleOK)
 	}
 
 	if m.opts.maxResponseTime <= 0 {
@@ -300,7 +346,7 @@ func (m *Memoizer[K, V, P]) get(key K, params P, waitForFresh bool) (V, error) {
 				zap.Time("fetched_at", ent.fetchedAt),
 				zap.Time("expires_at", ent.expiresAt),
 			)
-			return ent.value, nil
+			return stale, nil
 		}
 		m.debugForKey("memoize.refresh.wait", key,
 			zap.String("operation", operation),
@@ -329,7 +375,7 @@ func (m *Memoizer[K, V, P]) get(key K, params P, waitForFresh bool) (V, error) {
 				zap.Time("fetched_at", ent.fetchedAt),
 				zap.Time("expires_at", ent.expiresAt),
 			)
-			return ent.value, nil
+			return stale, nil
 		}
 		m.debugForKey("memoize.refresh.wait", key,
 			zap.String("operation", operation),
@@ -381,6 +427,9 @@ func (m *Memoizer[K, V, P]) entryWithinMinimumTTL(ent entry[V], now time.Time) b
 
 func (m *Memoizer[K, V, P]) entryExpired(ent entry[V], now time.Time) bool {
 	if m.entryWithinMinimumTTL(ent, now) {
+		return false
+	}
+	if _, _, ok := ent.servable(now); ok {
 		return false
 	}
 	return !now.Before(ent.expiresAt)
@@ -468,15 +517,32 @@ func (m *Memoizer[K, V, P]) fetch(ctx context.Context, key K, params P, c *call[
 	closed := m.isClosed
 	currentVersion := m.versions[key]
 	currentClearGen := m.clearGen
-	if cacheable && !m.isClosed && c.version == m.versions[key] && c.clearGen == m.clearGen {
-		currentEntry, hasCurrentEntry := m.entries[key]
+	valid := !m.isClosed && c.version == m.versions[key] && c.clearGen == m.clearGen
+	currentEntry, hasCurrentEntry := m.entries[key]
+
+	// With WithStaleOnError, a failed refresh serves the current value while
+	// it is within maxTTL. Not after Delete, Clear or Close.
+	var stale V
+	var staleUntil time.Time
+	serveStale := false
+	if err != nil && m.opts.staleOnError && valid && hasCurrentEntry {
+		stale, staleUntil, serveStale = currentEntry.servable(now)
+	}
+
+	if cacheable && valid {
 		if !hasCurrentEntry || !currentEntry.fetchedAt.After(c.startedAt) {
+			if serveStale {
+				ent.value, ent.staleUntil = stale, staleUntil
+			}
 			m.entries[key] = ent
 			cached = true
 		}
 	}
-	c.value = value
-	c.err = err
+	if serveStale {
+		c.value, c.err = stale, nil
+	} else {
+		c.value, c.err = value, err
+	}
 	if current, ok := m.calls[key]; ok && current == c {
 		delete(m.calls, key)
 	}
@@ -487,6 +553,7 @@ func (m *Memoizer[K, V, P]) fetch(ctx context.Context, key K, params P, c *call[
 		zap.Bool("cached", cached),
 		zap.Bool("cacheable", cacheable),
 		zap.Bool("closed", closed),
+		zap.Bool("served_stale", serveStale),
 		zap.Uint64("call_version", c.version),
 		zap.Uint64("current_version", currentVersion),
 		zap.Uint64("call_clear_generation", c.clearGen),
@@ -538,14 +605,15 @@ func (m *Memoizer[K, V, P]) entryForResult(value V, err error, now time.Time) (e
 
 func (m *Memoizer[K, V, P]) waitForColdMiss(c *call[V]) (V, error) {
 	if m.opts.hardTimeout > 0 {
-		return waitWithHardTimeout(c, m.opts.hardTimeout, entry[V]{}, false)
+		var zero V
+		return waitWithHardTimeout(c, m.opts.hardTimeout, zero, false)
 	}
 
 	<-c.done
 	return c.value, c.err
 }
 
-func (m *Memoizer[K, V, P]) waitForFresh(c *call[V], stale entry[V], staleOK bool) (V, error) {
+func (m *Memoizer[K, V, P]) waitForFresh(c *call[V], stale V, staleOK bool) (V, error) {
 	if m.opts.hardTimeout > 0 {
 		return waitWithHardTimeout(c, m.opts.hardTimeout, stale, staleOK)
 	}
@@ -554,12 +622,12 @@ func (m *Memoizer[K, V, P]) waitForFresh(c *call[V], stale entry[V], staleOK boo
 	return c.value, c.err
 }
 
-func waitWithHardTimeout[V any](c *call[V], timeout time.Duration, stale entry[V], staleOK bool) (V, error) {
+func waitWithHardTimeout[V any](c *call[V], timeout time.Duration, stale V, staleOK bool) (V, error) {
 	remaining := time.Until(c.startedAt.Add(timeout))
 	if remaining <= 0 {
 		c.cancel()
 		if staleOK {
-			return stale.value, nil
+			return stale, nil
 		}
 		var zero V
 		return zero, ErrTimeout
@@ -574,7 +642,7 @@ func waitWithHardTimeout[V any](c *call[V], timeout time.Duration, stale entry[V
 	case <-timer.C:
 		c.cancel()
 		if staleOK {
-			return stale.value, nil
+			return stale, nil
 		}
 		var zero V
 		return zero, ErrTimeout

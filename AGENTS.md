@@ -15,6 +15,10 @@ reviewing or changing it, keep these behavioral invariants in mind.
   result until the hard timeout is reached.
 - Error results are cached only when their TTL is positive. `ErrTimeout` and
   `context.Canceled` are not cached.
+- With `WithStaleOnError`, refresh errors are cached the same way, but callers
+  get the stale value instead while it is within its original `maxTTL`.
+  Retries never extend that. Without the option, a cached error replaces the
+  value.
 
 ## Timeout And Cancellation Rules
 
